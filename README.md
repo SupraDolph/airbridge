@@ -15,6 +15,22 @@ Some AirPlay devices (like [Juke Audio](https://jukeaudio.com/) multi-zone speak
 3. Forwarding to AirPlay devices using [libraop](https://github.com/philippe44/libraop)
 4. Or sending media URLs to Chromecast devices via CASTV2
 
+## Why this fork?
+
+This fork is maintained for a specific setup: a Harman Kardon AVR 171 and
+Symfonium. Symfonium sends music to Airbridge over DLNA, while Airbridge
+transcodes and forwards it to the receiver over AirPlay. This lets the AVR play
+formats such as Opus that it does not handle natively.
+
+The fork also contains changes developed while testing this setup, including
+improved volume handling and persistence, UPnP playback position and seeking,
+and automatic advancement to the queued next track. These changes address
+behavior seen with this receiver and controller combination; compatibility
+with other devices may vary.
+
+The goal is to keep the working fixes useful for this setup and consider
+upstreaming them once they are stable and generalized.
+
 ## Features
 
 - 🎵 Virtual DLNA renderer per AirPlay/Chromecast zone

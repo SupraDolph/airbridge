@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ type RendererInstance struct {
 	State        *state.PlayerState
 	Player       upnp.Player // Generic player interface
 	EventManager *upnp.EventManager
-	server       *http.Server      // Per-renderer HTTP server
+	server       *http.Server // Per-renderer HTTP server
 	cancel       context.CancelFunc
 	ssdpCancel   context.CancelFunc // Cancels SSDP announcements for this renderer
 }
@@ -206,6 +207,21 @@ func (b *Bridge) addRenderer(r *database.Renderer) error {
 
 	// Set up state change callback for WebSocket broadcast
 	rendererID := r.ID
+	volumeKey := rendererVolumeSettingKey(rendererID)
+	if savedVolume, err := b.db.GetSetting(volumeKey); err != nil {
+		log.Printf("Failed to load volume for renderer %s: %v", rendererID, err)
+	} else if savedVolume != "" {
+		if volume, err := strconv.Atoi(savedVolume); err == nil {
+			inst.State.SetVolume(volume)
+		} else {
+			log.Printf("Ignoring invalid saved volume %q for renderer %s", savedVolume, rendererID)
+		}
+	}
+	inst.State.SetOnVolumeChange(func(volume int) {
+		if err := b.db.SetSetting(volumeKey, strconv.Itoa(volume)); err != nil {
+			log.Printf("Failed to persist volume for renderer %s: %v", rendererID, err)
+		}
+	})
 	if b.onStateChange != nil {
 		cb := b.onStateChange
 		inst.State.SetOnStateChange(func(s state.TransportState) {
@@ -275,6 +291,10 @@ func (b *Bridge) addRenderer(r *database.Renderer) error {
 	b.startRendererSSDP(inst)
 
 	return nil
+}
+
+func rendererVolumeSettingKey(rendererID string) string {
+	return "renderer_volume:" + rendererID
 }
 
 // startRendererHTTPServer starts a dedicated HTTP server for a renderer.

@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 RUN git clone https://github.com/philippe44/libraop.git . \
-    && git submodule update --init --recursive
+    && git submodule update --init
 
 WORKDIR /src/build
 RUN cmake .. && make

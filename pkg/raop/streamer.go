@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // StreamConfig holds configuration for a RAOP stream.
@@ -30,6 +31,7 @@ type Streamer struct {
 	mu          sync.Mutex
 	running     bool
 	done        chan struct{} // Signals when cmd.Wait() completes
+	inputDone   chan struct{} // Signals that all PCM has been written to cliraop
 }
 
 // NewStreamer creates a new RAOP streamer.
@@ -146,11 +148,13 @@ func (s *Streamer) Start(ctx context.Context, audio io.Reader) error {
 
 	s.running = true
 	s.done = make(chan struct{})
+	s.inputDone = make(chan struct{})
 
 	// Pipe audio to cliraop
 	go func() {
-		defer stdin.Close()
 		_, _ = io.Copy(stdin, audio)
+		_ = stdin.Close()
+		close(s.inputDone)
 	}()
 
 	// Wait for command to finish in background (only place cmd.Wait is called)
@@ -201,6 +205,42 @@ func (s *Streamer) WaitForCompletion() error {
 	// Wait for the background goroutine to complete (which calls cmd.Wait)
 	<-done
 	return nil
+}
+
+// WaitForInputCompletion waits until all PCM has been accepted by cliraop.
+func (s *Streamer) WaitForInputCompletion(timeout time.Duration) bool {
+	s.mu.Lock()
+	done := s.inputDone
+	s.mu.Unlock()
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// WaitForCompletionTimeout bounds the wait for cliraop to close after EOF.
+func (s *Streamer) WaitForCompletionTimeout(timeout time.Duration) bool {
+	s.mu.Lock()
+	done := s.done
+	s.mu.Unlock()
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // SetVolume adjusts the volume (note: requires restart with cliraop).

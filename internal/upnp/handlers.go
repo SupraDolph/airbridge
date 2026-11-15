@@ -2,11 +2,15 @@ package upnp
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"html"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/kenyonj/airbridge/internal/state"
 )
@@ -21,6 +25,31 @@ type Player interface {
 
 // AVTransportHandler handles AVTransport SOAP requests.
 func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) http.HandlerFunc {
+	// RAOP players can report natural end of stream. Consume the queued URI
+	// here so DLNA controllers can hand over the next track in advance.
+	if notifier, ok := player.(interface{ SetOnPlaybackComplete(func()) }); ok {
+		notifier.SetOnPlaybackComplete(func() {
+			uri, meta := st.TakeNextURI()
+			log.Printf("RAOP track completed; queued next URI=%q", uri)
+			if uri == "" {
+				st.SetTransportState(state.StateStopped)
+				em.NotifyTransportState(string(state.StateStopped))
+				return
+			}
+			st.SetTransportState(state.StateTransition)
+			em.NotifyTransportState(string(state.StateTransition))
+			st.SetTrackDuration(metadataDuration(meta))
+			if err := player.Play(st.Context(), uri, st.GetVolume()); err != nil {
+				log.Printf("Next track play error: %v", err)
+				st.SetTransportState(state.StateStopped)
+				em.NotifyTransportState(string(state.StateStopped))
+				return
+			}
+			st.SetTransportState(state.StatePlaying)
+			st.MarkPlaybackStarted()
+			em.NotifyTransportState(string(state.StatePlaying))
+		})
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := st.Context()
 		action := ParseSOAPAction(r.Header.Get("SOAPACTION"))
@@ -37,16 +66,40 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 			}
 			uri := XMLText(body, "CurrentURI")
 			meta := XMLText(body, "CurrentURIMetaData")
-			st.SetURI(uri, meta)
+			if st.GetTransportState() == state.StatePlaying {
+				// Some controllers use SetAVTransportURI as their queue signal
+				// instead of SetNextAVTransportURI. Keep the current track intact;
+				// a following Play makes this an immediate skip, otherwise it
+				// becomes the next track at natural completion.
+				st.SetPendingURI(uri, meta)
+				log.Printf("SetAVTransportURI queued during playback: %s", uri)
+			} else {
+				st.SetURI(uri, meta)
+				st.SetTrackDuration(metadataDuration(meta))
+				log.Printf("SetAVTransportURI selected: %s", uri)
+			}
+			st.SetTrackDuration(metadataDuration(meta))
 			log.Printf("SetAVTransportURI: %s", uri)
 			WriteSOAPResponse(w, AVTransportType, "SetAVTransportURIResponse", "")
+
+		case "SetNextAVTransportURI":
+			if !st.HasSession(controller) {
+				WriteSOAPError(w, 712, "Session in use")
+				return
+			}
+			st.SetNextURI(XMLText(body, "NextURI"), XMLText(body, "NextURIMetaData"))
+			log.Printf("SetNextAVTransportURI: %s", XMLText(body, "NextURI"))
+			WriteSOAPResponse(w, AVTransportType, "SetNextAVTransportURIResponse", "")
 
 		case "Play":
 			if !st.AcquireOrCheckSession(controller, true) {
 				WriteSOAPError(w, 712, "Session in use")
 				return
 			}
-			uri, _ := st.GetURI()
+			uri, meta := st.TakePendingURI()
+			if uri == "" {
+				uri, meta = st.GetURI()
+			}
 			if uri == "" {
 				WriteSOAPError(w, 714, "No content selected")
 				return
@@ -54,6 +107,7 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 
 			// Start playback asynchronously
 			go func() {
+				st.SetTrackDuration(metadataDuration(meta))
 				st.SetTransportState(state.StateTransition)
 				em.NotifyTransportState(string(state.StateTransition))
 				if err := player.Play(ctx, uri, st.GetVolume()); err != nil {
@@ -63,9 +117,52 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 					return
 				}
 				st.SetTransportState(state.StatePlaying)
+				st.MarkPlaybackStarted()
 				em.NotifyTransportState(string(state.StatePlaying))
 			}()
 			WriteSOAPResponse(w, AVTransportType, "PlayResponse", "")
+
+		case "Seek":
+			if !st.HasSession(controller) {
+				WriteSOAPError(w, 712, "Session in use")
+				return
+			}
+			if XMLText(body, "Unit") != "REL_TIME" {
+				WriteSOAPError(w, 710, "Seek mode not supported")
+				return
+			}
+			position, err := parseUPnPTime(XMLText(body, "Target"))
+			if err != nil {
+				WriteSOAPError(w, 711, "Illegal seek target")
+				return
+			}
+			uri, meta := st.GetURI()
+			if uri == "" {
+				WriteSOAPError(w, 714, "No content selected")
+				return
+			}
+			seekPlayer, ok := player.(interface {
+				PlayFrom(context.Context, string, int, time.Duration) error
+			})
+			if !ok {
+				WriteSOAPError(w, 710, "Seeking is not supported by this output")
+				return
+			}
+			st.SetTransportState(state.StateTransition)
+			em.NotifyTransportState(string(state.StateTransition))
+			go func() {
+				st.SetTrackDuration(metadataDuration(meta))
+				if err := seekPlayer.PlayFrom(ctx, uri, st.GetVolume(), position); err != nil {
+					log.Printf("Seek error: %v", err)
+					st.SetTransportState(state.StateStopped)
+					em.NotifyTransportState(string(state.StateStopped))
+					return
+				}
+				st.SetTransportState(state.StatePlaying)
+				st.MarkPlaybackStartedAt(position)
+				em.NotifyTransportState(string(state.StatePlaying))
+			}()
+			WriteSOAPResponse(w, AVTransportType, "SeekResponse", "")
 
 		case "Pause":
 			if !st.HasSession(controller) {
@@ -108,32 +205,40 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 			WriteSOAPResponse(w, AVTransportType, "GetTransportInfoResponse", resp)
 
 		case "GetPositionInfo":
-			uri, _ := st.GetURI()
+			uri, meta := st.GetURI()
+			duration, elapsed := st.GetTrackPosition()
 			resp := fmt.Sprintf(
-				"<Track>0</Track>"+
-					"<TrackDuration>00:00:00</TrackDuration>"+
-					"<TrackMetaData></TrackMetaData>"+
+				"<Track>1</Track>"+
+					"<TrackDuration>%s</TrackDuration>"+
+					"<TrackMetaData>%s</TrackMetaData>"+
 					"<TrackURI>%s</TrackURI>"+
-					"<RelTime>00:00:00</RelTime>"+
-					"<AbsTime>00:00:00</AbsTime>"+
+					"<RelTime>%s</RelTime>"+
+					"<AbsTime>%s</AbsTime>"+
 					"<RelCount>0</RelCount>"+
 					"<AbsCount>0</AbsCount>",
-				html.EscapeString(uri))
+				formatUPnPTime(duration), html.EscapeString(meta), html.EscapeString(uri),
+				formatUPnPTime(elapsed), formatUPnPTime(elapsed))
 			WriteSOAPResponse(w, AVTransportType, "GetPositionInfoResponse", resp)
 
 		case "GetMediaInfo":
 			uri, meta := st.GetURI()
+			duration, _ := st.GetTrackPosition()
+			nextURI, nextMeta := st.GetNextURI()
+			tracks := 1
+			if nextURI != "" {
+				tracks = 2
+			}
 			resp := fmt.Sprintf(
-				"<NrTracks>1</NrTracks>"+
-					"<MediaDuration>00:00:00</MediaDuration>"+
+				"<NrTracks>%d</NrTracks>"+
+					"<MediaDuration>%s</MediaDuration>"+
 					"<CurrentURI>%s</CurrentURI>"+
 					"<CurrentURIMetaData>%s</CurrentURIMetaData>"+
-					"<NextURI></NextURI>"+
-					"<NextURIMetaData></NextURIMetaData>"+
+					"<NextURI>%s</NextURI>"+
+					"<NextURIMetaData>%s</NextURIMetaData>"+
 					"<PlayMedium>NETWORK</PlayMedium>"+
 					"<RecordMedium>NOT_IMPLEMENTED</RecordMedium>"+
 					"<WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
-				html.EscapeString(uri), html.EscapeString(meta))
+				tracks, formatUPnPTime(duration), html.EscapeString(uri), html.EscapeString(meta), html.EscapeString(nextURI), html.EscapeString(nextMeta))
 			WriteSOAPResponse(w, AVTransportType, "GetMediaInfoResponse", resp)
 
 		case "GetTransportSettings":
@@ -148,6 +253,60 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 			WriteSOAPError(w, 401, "Invalid Action")
 		}
 	}
+}
+
+func metadataDuration(metadata string) time.Duration {
+	decoder := xml.NewDecoder(strings.NewReader(metadata))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return 0
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "res" {
+			continue
+		}
+		for _, attr := range start.Attr {
+			if attr.Name.Local == "duration" {
+				parts := strings.Split(attr.Value, ":")
+				if len(parts) != 3 {
+					return 0
+				}
+				hours, errH := strconv.ParseFloat(parts[0], 64)
+				minutes, errM := strconv.ParseFloat(parts[1], 64)
+				seconds, errS := strconv.ParseFloat(parts[2], 64)
+				if errH != nil || errM != nil || errS != nil {
+					return 0
+				}
+				return time.Duration((hours*3600 + minutes*60 + seconds) * float64(time.Second))
+			}
+		}
+	}
+}
+
+func formatUPnPTime(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	seconds := int64(d / time.Second)
+	hours := seconds / 3600
+	minutes := (seconds % 3600) / 60
+	seconds %= 60
+	return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+}
+
+func parseUPnPTime(value string) (time.Duration, error) {
+	parts := strings.Split(value, ":")
+	if len(parts) != 3 {
+		return 0, fmt.Errorf("invalid UPnP time %q", value)
+	}
+	hours, errH := strconv.ParseFloat(parts[0], 64)
+	minutes, errM := strconv.ParseFloat(parts[1], 64)
+	seconds, errS := strconv.ParseFloat(parts[2], 64)
+	if errH != nil || errM != nil || errS != nil || hours < 0 || minutes < 0 || seconds < 0 || minutes >= 60 || seconds >= 60 {
+		return 0, fmt.Errorf("invalid UPnP time %q", value)
+	}
+	return time.Duration((hours*3600 + minutes*60 + seconds) * float64(time.Second)), nil
 }
 
 // RenderingControlHandler handles RenderingControl SOAP requests.
@@ -175,6 +334,7 @@ func RenderingControlHandler(st *state.PlayerState, player Player) http.HandlerF
 			if v > 100 {
 				v = 100
 			}
+			log.Printf("RenderingControl SetVolume: applying %d", v)
 			st.SetVolume(v)
 			if err := player.SetVolume(ctx, v); err != nil {
 				log.Printf("SetVolume error: %v", err)
