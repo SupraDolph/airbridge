@@ -3,6 +3,7 @@ name: Build and Push Docker Image
 on:
   push:
     tags: ['v*']
+    branches: ['codex/airplay-metadata-test']
   workflow_dispatch:
 
 env:
@@ -38,7 +39,8 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref != 'refs/heads/codex/airplay-metadata-test' }}
+            type=raw,value=test,enable=${{ github.ref == 'refs/heads/codex/airplay-metadata-test' }}
 
       - name: Get version
         id: version

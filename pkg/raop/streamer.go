@@ -6,20 +6,44 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+type Track struct {
+	Title, Artist, Album string
+	Duration             time.Duration
+}
 
 // StreamConfig holds configuration for a RAOP stream.
 type StreamConfig struct {
+	Track          Track
+	Position       time.Duration
+	MetadataCaps   string
 	Host           string // Target host IP
 	Port           int    // Target port
 	Volume         int    // Volume 0-100
 	EncryptionType string // Encryption type from TXT record (e.g., "0,4")
 	UseALAC        bool   // Use ALAC compression
+}
+
+// Keep the three encoded text fields within the sender's 1024-byte DMAP buffer.
+func safeField(value string) string {
+	value = strings.ReplaceAll(value, "\x00", "")
+	if len(value) <= 240 {
+		return value
+	}
+	value = value[:240]
+	for !utf8.ValidString(value) {
+		value = value[:len(value)-1]
+	}
+	return value
 }
 
 // Streamer manages streaming audio to a RAOP device.
@@ -124,12 +148,24 @@ func (s *Streamer) Start(ctx context.Context, audio io.Reader) error {
 		args = append(args, "-a")
 	}
 
+	if caps := s.config.MetadataCaps; caps != "" {
+		args = append(args, "-m", caps)
+	}
+
 	// Add host and stdin indicator
 	args = append(args, s.config.Host, "-")
 
 	log.Printf("Starting cliraop: %s %v", s.cliraopPath, args)
 
 	s.cmd = exec.CommandContext(ctx, s.cliraopPath, args...)
+	track := s.config.Track
+	s.cmd.Env = append(os.Environ(),
+		"AIRBRIDGE_TITLE="+safeField(track.Title),
+		"AIRBRIDGE_ARTIST="+safeField(track.Artist),
+		"AIRBRIDGE_ALBUM="+safeField(track.Album),
+		fmt.Sprintf("AIRBRIDGE_DURATION_MS=%d", track.Duration.Milliseconds()),
+		fmt.Sprintf("AIRBRIDGE_POSITION_MS=%d", s.config.Position.Milliseconds()),
+	)
 
 	// Set up stdin pipe
 	stdin, err := s.cmd.StdinPipe()

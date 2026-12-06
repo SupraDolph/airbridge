@@ -1,0 +1,33 @@
+diff --git a/src/cliraop.c b/src/cliraop.c
+index a827790..daf186e 100644
+--- a/src/cliraop.c
++++ b/src/cliraop.c
+@@ -320,7 +320,10 @@ int main(int argc, char *argv[]) {
+ 	start = raopcl_get_ntp(NULL);
+ 	status = PLAYING;
+ 
+-	buf = malloc(DEFAULT_FRAMES_PER_CHUNK * 4);
++	const char *title = getenv("AIRBRIDGE_TITLE"), *artist = getenv("AIRBRIDGE_ARTIST"), *album = getenv("AIRBRIDGE_ALBUM");
++    const char *duration = getenv("AIRBRIDGE_DURATION_MS"), *position = getenv("AIRBRIDGE_POSITION_MS");
++    bool announced = false;
++    buf = malloc(DEFAULT_FRAMES_PER_CHUNK * 4);
+ 	
+ 	do {
+ 		uint64_t playtime, now;
+@@ -341,6 +344,16 @@ int main(int argc, char *argv[]) {
+ 			if (!n)	continue;
+ 			raopcl_send_chunk(raopcl, buf, n / 4, &playtime);
+ 			frames += n / 4;
++            if (!announced && frames >= 44100 * 3 / 2) {
++                announced = true;
++                if (!title) title = "";
++                if (!artist) artist = "";
++                if (!album) album = "";
++                if ((*title || *artist || *album) && strlen(title) <= 240 && strlen(artist) <= 240 && strlen(album) <= 240)
++                    raopcl_set_daap(raopcl, 3, "minm", 's', title, "asar", 's', artist, "asal", 's', album);
++                if (duration && strtoul(duration, NULL, 10) > 0)
++                    raopcl_set_progress_ms(raopcl, position ? strtoul(position, NULL, 10) : 0, strtoul(duration, NULL, 10));
++            }
+ 		}
+ 
+ 		if (interactive && kbhit()) {

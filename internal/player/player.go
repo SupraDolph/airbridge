@@ -90,6 +90,10 @@ func (p *RAOPPlayer) Play(ctx context.Context, uri string, volume int) error {
 
 // PlayFrom starts a stream at the requested position.
 func (p *RAOPPlayer) PlayFrom(ctx context.Context, uri string, volume int, position time.Duration) error {
+	return p.PlayTrack(ctx, uri, volume, position, raop.Track{})
+}
+
+func (p *RAOPPlayer) PlayTrack(ctx context.Context, uri string, volume int, position time.Duration, track raop.Track) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -119,7 +123,7 @@ func (p *RAOPPlayer) PlayFrom(ctx context.Context, uri string, volume int, posit
 		Port: p.device.Port,
 		// Set the amplifier's AirPlay volume when establishing this session.
 		// Subsequent RenderingControl changes are applied to PCM live.
-		Volume: baseVolume,
+		Volume: baseVolume, Track: track, Position: position, MetadataCaps: p.device.TXTRecord["md"],
 	})
 	if err != nil {
 		cancel()

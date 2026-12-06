@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kenyonj/airbridge/internal/state"
+	"github.com/kenyonj/airbridge/pkg/raop"
 )
 
 // Player interface for audio playback backends.
@@ -21,6 +22,36 @@ type Player interface {
 	Pause(ctx context.Context) error
 	Stop(ctx context.Context) error
 	SetVolume(ctx context.Context, volume int) error
+}
+
+type metadataPlayer interface {
+	PlayTrack(context.Context, string, int, time.Duration, raop.Track) error
+}
+
+func playTrack(p Player, ctx context.Context, uri, didl string, volume int) error {
+	if rp, ok := p.(metadataPlayer); ok {
+		return rp.PlayTrack(ctx, uri, volume, 0, trackInfo(didl))
+	}
+	return p.Play(ctx, uri, volume)
+}
+
+func trackInfo(didl string) raop.Track {
+	var doc struct {
+		Item struct {
+			Title   string `xml:"title"`
+			Artist  string `xml:"artist"`
+			Creator string `xml:"creator"`
+			Album   string `xml:"album"`
+		} `xml:"item"`
+	}
+	if err := xml.Unmarshal([]byte(didl), &doc); err != nil {
+		return raop.Track{}
+	}
+	artist := doc.Item.Artist
+	if artist == "" {
+		artist = doc.Item.Creator
+	}
+	return raop.Track{Title: doc.Item.Title, Artist: artist, Album: doc.Item.Album, Duration: metadataDuration(didl)}
 }
 
 // AVTransportHandler handles AVTransport SOAP requests.
@@ -39,7 +70,7 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 			st.SetTransportState(state.StateTransition)
 			em.NotifyTransportState(string(state.StateTransition))
 			st.SetTrackDuration(metadataDuration(meta))
-			if err := player.Play(st.Context(), uri, st.GetVolume()); err != nil {
+			if err := playTrack(player, st.Context(), uri, meta, st.GetVolume()); err != nil {
 				log.Printf("Next track play error: %v", err)
 				st.SetTransportState(state.StateStopped)
 				em.NotifyTransportState(string(state.StateStopped))
@@ -110,7 +141,7 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 				st.SetTrackDuration(metadataDuration(meta))
 				st.SetTransportState(state.StateTransition)
 				em.NotifyTransportState(string(state.StateTransition))
-				if err := player.Play(ctx, uri, st.GetVolume()); err != nil {
+				if err := playTrack(player, ctx, uri, meta, st.GetVolume()); err != nil {
 					log.Printf("Play error: %v", err)
 					st.SetTransportState(state.StateStopped)
 					em.NotifyTransportState(string(state.StateStopped))
@@ -152,7 +183,13 @@ func AVTransportHandler(st *state.PlayerState, player Player, em *EventManager) 
 			em.NotifyTransportState(string(state.StateTransition))
 			go func() {
 				st.SetTrackDuration(metadataDuration(meta))
-				if err := seekPlayer.PlayFrom(ctx, uri, st.GetVolume(), position); err != nil {
+				var err error
+				if rp, ok := player.(metadataPlayer); ok {
+					err = rp.PlayTrack(ctx, uri, st.GetVolume(), position, trackInfo(meta))
+				} else {
+					err = seekPlayer.PlayFrom(ctx, uri, st.GetVolume(), position)
+				}
+				if err != nil {
 					log.Printf("Seek error: %v", err)
 					st.SetTransportState(state.StateStopped)
 					em.NotifyTransportState(string(state.StateStopped))

@@ -10,7 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+COPY patches/cliraop-now-playing.patch /tmp/now-playing.patch
 RUN git clone https://github.com/philippe44/libraop.git . \
+    && git checkout c14088da44df37f58ef7a45b8ce8a3cbc051c5e4 \
+    && git apply /tmp/now-playing.patch \
     && git submodule update --init
 
 WORKDIR /src/build
